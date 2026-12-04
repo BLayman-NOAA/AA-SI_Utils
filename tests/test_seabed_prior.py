@@ -146,3 +146,15 @@ def test_a_scattering_layer_is_not_taken_for_the_seabed():
     with pytest.warns(UserWarning):
         unfloored = detect_seafloor_phase(ds, max_gap_s=None, min_seabed_sv_db=None)
     assert np.nanmedian(unfloored.values) < 40.0
+
+
+@pytest.mark.parametrize("n_ping", [1, 2, 3])
+def test_a_file_shorter_than_one_slab_still_gets_a_line(n_ping):
+    """HB2407 has one-ping raw files; the slab centres used to fall outside them."""
+    ds, truth = make_synthetic_sv(n_ping=40, seabed_depth_m=100.0)
+    short = ds.isel(ping_time=slice(0, n_ping))
+
+    line = detect_seafloor_phase(short)
+
+    assert line.sizes["ping_time"] == n_ping
+    np.testing.assert_allclose(line.values, truth["edge_m"][:n_ping], atol=2.0)

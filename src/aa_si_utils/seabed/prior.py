@@ -211,7 +211,10 @@ def estimate_prior(
         step = max(slab_pings, geom.seconds_to_pings(spacing_s))
         n_even = max(2, n_ping // step)
         budget = n_even
-    centers = sorted(set(np.linspace(slab_pings // 2, n_ping - 1 - slab_pings // 2, n_even).astype(int).tolist()))
+    # Clamped so a file shorter than one slab still has its centres inside it.
+    first = min(slab_pings // 2, n_ping - 1)
+    last = max(n_ping - 1 - slab_pings // 2, 0)
+    centers = sorted(set(np.linspace(first, last, n_even).astype(int).tolist()))
     slabs = {}
 
     def ensure(c):

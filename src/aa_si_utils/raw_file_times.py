@@ -45,6 +45,37 @@ _MIN_RECORD = _HEADER_LEN + 4
 # NME0/XML0 runs are short, so a ping is normally within a handful of records.
 _MAX_TAIL_RECORDS = 500
 
+# Bytes fetched in one request from the end of a remote file. Comfortably holds
+# the trailing navigation and motion records an EK80 file ends with, so the
+# walk back to the last ping is served from memory.
+_REMOTE_TAIL_BYTES = 256 * 2**10
+
+
+class _RemoteTail:
+    """Seekable reader over a remote file, holding its tail in memory.
+
+    Reads inside the held tail cost nothing. A read that starts before it,
+    such as the header of a large ping datagram, is one ranged request.
+    """
+
+    def __init__(self, fs, path, size):
+        self._fs = fs
+        self._path = path
+        self._start = max(0, size - _REMOTE_TAIL_BYTES)
+        self._tail = fs.cat_file(path, start=self._start, end=size)
+        self._pos = 0
+
+    def seek(self, pos):
+        self._pos = pos
+
+    def read(self, n):
+        pos = self._pos
+        self._pos += n
+        if pos >= self._start:
+            offset = pos - self._start
+            return self._tail[offset:offset + n]
+        return self._fs.cat_file(self._path, start=pos, end=pos + n)
+
 
 def _nt_to_naive_utc(nt_timestamp):
     """Convert a 64-bit NT timestamp to a naive UTC datetime.
@@ -122,10 +153,12 @@ def last_ping_time(path, storage_options=None):
     """Time of the last ping recorded in a Simrad raw file.
 
     Tries a backwards walk from EOF first, which reads a few hundred bytes. For
-    local files it falls back to a forward header scan, which survives the
-    truncated tail that is the backwards walk's usual failure. Remote paths skip
-    that fallback: a forward walk over object storage costs thousands of small
-    range requests, too steep for a file that is probably damaged.
+    a remote file the end of the file is fetched in one request and walked in
+    memory. For local files it falls back to a forward header scan, which
+    survives the truncated tail that is the backwards walk's usual failure.
+    Remote paths skip that fallback: a forward walk over object storage costs
+    thousands of small range requests, too steep for a file that is probably
+    damaged.
 
     Args:
         path: Local path or remote URL of a ``.raw`` file.
@@ -138,8 +171,10 @@ def last_ping_time(path, storage_options=None):
     try:
         if _storage.is_remote(path):
             fs = _storage.get_fs(path, storage_options)
-            with fs.open(str(path), "rb") as fh:
-                return _last_ping_from_tail(fh, fs.size(str(path)))
+            size = fs.size(str(path))
+            if size < _MIN_RECORD:
+                return None
+            return _last_ping_from_tail(_RemoteTail(fs, str(path), size), size)
 
         with open(path, "rb") as fh:
             fh.seek(0, os.SEEK_END)

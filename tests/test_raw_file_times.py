@@ -11,8 +11,10 @@ from __future__ import annotations
 from datetime import datetime
 from struct import pack
 
+import fsspec
 import pytest
 
+from aa_si_utils import raw_file_times
 from aa_si_utils.data_retrieval import filter_paths_by_file_time
 from aa_si_utils.raw_file_times import (
     _last_ping_from_scan,
@@ -120,6 +122,76 @@ def test_unreadable_and_empty_files_return_none(tmp_path):
 def test_file_without_ping_datagrams_returns_none(tmp_path):
     data = _record(b"XML0", datetime(2024, 10, 12, 5, 0, 0), b"<Configuration/>")
     assert last_ping_time(_write_raw(tmp_path / "D20241012-T050000.raw", data)) is None
+
+
+# ---------------------------------------------------------------------------
+# last_ping_time on a remote file (memory:// stands in for gs://)
+# ---------------------------------------------------------------------------
+
+_REMOTE_DIR = "/raw_file_times_tests"
+
+
+@pytest.fixture
+def remote_reads(monkeypatch):
+    """Record every ranged read made against the in-memory store."""
+    fs = fsspec.filesystem("memory")
+    calls = []
+    original = fs.cat_file
+
+    def counting(path, start=None, end=None, **kwargs):
+        calls.append((start, end))
+        return original(path, start=start, end=end, **kwargs)
+
+    monkeypatch.setattr(fs, "cat_file", counting, raising=False)
+    yield calls
+    if fs.exists(_REMOTE_DIR):
+        fs.rm(_REMOTE_DIR, recursive=True)
+
+
+def _remote_raw(name, data: bytes) -> str:
+    fsspec.filesystem("memory").pipe(f"{_REMOTE_DIR}/{name}", data)
+    return f"memory:/{_REMOTE_DIR}/{name}"
+
+
+def _ek80_with_trailing_records(ping_times, ping_body: bytes) -> bytes:
+    """Pings followed by the run of NME0 and MRU1 records real EK80 files end with."""
+    data = _record(b"XML0", ping_times[0], b"<Configuration/>")
+    for when in ping_times:
+        data += _record(b"RAW3", when, ping_body)
+    for _ in range(6):
+        data += _record(b"NME0", ping_times[-1], b"$GPGGA,,,,")
+        data += _record(b"MRU1", ping_times[-1], b"\x00" * 16)
+    return data
+
+
+def test_remote_tail_walk_is_one_request(remote_reads):
+    pings = [datetime(2024, 10, 12, 5, 0, 0), datetime(2024, 10, 12, 5, 15, 0)]
+    url = _remote_raw(
+        "D20241012-T050000.raw", _ek80_with_trailing_records(pings, b"\x00" * 32)
+    )
+
+    assert last_ping_time(url) == pings[-1]
+    assert len(remote_reads) == 1
+
+
+def test_remote_ping_header_before_held_tail(remote_reads, monkeypatch):
+    # A ping datagram larger than the held tail puts its header outside it,
+    # which costs one more small read and must give the same answer.
+    monkeypatch.setattr(raw_file_times, "_REMOTE_TAIL_BYTES", 512)
+    pings = [datetime(2024, 10, 12, 5, 0, 0), datetime(2024, 10, 12, 5, 15, 0)]
+    url = _remote_raw(
+        "D20241012-T050000.raw", _ek80_with_trailing_records(pings, b"\x00" * 4096)
+    )
+
+    assert last_ping_time(url) == pings[-1]
+    assert len(remote_reads) == 2
+    assert remote_reads[1][1] - remote_reads[1][0] == 16
+
+
+def test_remote_empty_short_and_missing_files_return_none(remote_reads):
+    assert last_ping_time(_remote_raw("empty.raw", b"")) is None
+    assert last_ping_time(_remote_raw("junk.raw", b"not a raw file")) is None
+    assert last_ping_time(f"memory:/{_REMOTE_DIR}/missing.raw") is None
 
 
 # ---------------------------------------------------------------------------

@@ -8,6 +8,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `smooth_sv`, a centered moving average of Sv over pings and range samples,
+  taken in the linear domain. NaN samples are left out of the averages and
+  stay NaN unless `fill_missing` is set. The average never crosses a break:
+  the pings are split where the time between two pings exceeds `max_gap` and
+  where the range spacing read from `echo_range` changes (a pulse length
+  change, or two files with different sound speeds), and each run is smoothed
+  on its own. `start`, `end` or `window` trim the result after smoothing, and
+  a warning says when too few pings lie outside the window to smooth its
+  ends. Stays lazy on dask input.
+- `select_ping_time_range` takes `pad`, a duration added to both ends of
+  every window after any snapping. Use it when the selection feeds a windowed
+  operation such as `smooth_sv`, which trims back to the true window itself.
+- `ping_time_selection_is_empty` tells from a dataset's first and last time
+  alone that `select_ping_time_range` would return None, so a runner can skip
+  opening a stored dataset that every window misses. Only a certain answer is
+  True.
+- `add_splitbeam_angle` calls echopype's `add_splitbeam_angle` after checking
+  that none of the four angle calibration parameters in the Sv dataset is None
+  on a channel. A None raises a `ValueError` naming the parameter and the
+  channel, where echopype fails with a `TypeError` dividing by None. NaN, as
+  on a single-beam channel, still gives NaN angles. The
+  recipe manager's `ep_add_splitbeam_angle` op calls it.
+
+### Changed
+- `last_ping_time` fetches the last 256 KiB of a remote raw file in one
+  request and walks back to the last ping in memory, instead of two requests
+  per record. On RL2307 files read from a workstation it went from 1.7 s to
+  0.14 s per file, which speeds up the time window filter on remote raw
+  folders. Results are unchanged. Mirrored in
+  `aa_si_calibration.raw_file_times`.
+
+### Fixed
+- `smooth_sv` no longer fails on dask input when a run of pings, the whole
+  dataset or the range axis is shorter than half the window ("The overlapping
+  depth 3 is larger than your array 2"). A run of one or two pings split off
+  by `max_gap` was enough. The overlap is clamped to the length of the run,
+  and the values equal the NumPy result.
+- `select_ping_time_range` with `pad` or `snap_to_bin` took a string end
+  bound as its first instant, so `end: "2024-10-15T13:38"` was padded or
+  snapped from 13:38:00 while the plain selection keeps pings through
+  13:38:59. A string end now covers the whole period it names in all three,
+  so a padded or snapped selection always holds every ping of the plain one.
+  `ping_time_selection_is_empty` follows. Runs affected: an end bound coarser
+  than a second with `pad` or `snap_to_bin`; rerun those with `--force-step`
+  on the selection step. An end given to the second snaps to whole-second
+  bins as before; with `pad` it now reaches the last instant of that second
+  before the pad is added. Datetime and timezone-aware ends are unchanged.
+- `detect_seafloor_phase` no longer fails on a file of one or two pings. The
+  slab prior placed its slab centres outside such a file (`IndexError` in
+  `slab_profile`); they are now clamped into it. HB2407 has raw files holding
+  a single ping. Files of five pings or more are unaffected.
+- `rechunk_dataset` drops the chunk encoding its input inherited from the
+  store it was read from, so the result is written in the chunks asked for. A
+  survey merged from per-file stores carried the first file's encoding, and a
+  Zarr write follows the encoding over the dask chunks: with a first file of
+  two MVBS columns the HB2407 survey store would have been written two columns
+  to a chunk.
+
+### Added
 - `aa_si_utils.seabed`, a phase-aware dynamic-programming seabed detector
   implementing the Mode 1 core path of the v4 design (Stages 0, 2b, 3, 4, 5,
   5c, 6 and 8). `detect_seafloor_phase` is the recipe entry point and returns

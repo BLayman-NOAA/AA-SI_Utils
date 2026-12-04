@@ -244,6 +244,33 @@ def test_rechunk_dataset_sets_ping_time_chunk_size():
     xr.testing.assert_allclose(result["Sv"].compute(), ds_Sv["Sv"])
 
 
+def test_rechunk_dataset_is_written_in_the_chunks_asked_for(tmp_path):
+    """A survey merged from per-file stores carries the first file's chunk
+    encoding, which a Zarr write would follow instead of the dask chunks.
+    """
+    pytest.importorskip("dask.array")
+    pytest.importorskip("zarr")
+    time = np.arange(8).astype("datetime64[s]")
+    parts = []
+    for index, columns in enumerate((slice(0, 2), slice(2, 8))):
+        part = xr.Dataset(
+            {"Sv": (("ping_time", "depth"), np.random.rand(8, 4)[columns])},
+            coords={"ping_time": time[columns], "depth": np.arange(4.0)},
+        )
+        part.to_zarr(tmp_path / f"part_{index}.zarr")
+        parts.append(xr.open_zarr(tmp_path / f"part_{index}.zarr"))
+    merged = xr.concat(parts, dim="ping_time")
+    assert merged["Sv"].encoding["chunks"] == (2, 4)
+
+    result = utils.rechunk_dataset(merged, ping_time_chunk=4)
+    result.to_zarr(tmp_path / "merged.zarr")
+
+    written = xr.open_zarr(tmp_path / "merged.zarr")
+    assert written["Sv"].encoding["chunks"] == (4, 4)
+    assert merged["Sv"].encoding["chunks"] == (2, 4)
+    xr.testing.assert_allclose(written["Sv"].compute(), merged["Sv"].compute())
+
+
 def test_create_data_mask_matches_pure_mask_composition():
     ds_Sv = _make_ds_sv()
     echodata = _make_echodata(ds_Sv)

@@ -429,6 +429,77 @@ def add_location(ds_Sv: xr.Dataset,
     )
 
 
+_ANGLE_PARAMS = (
+    "angle_sensitivity_alongship",
+    "angle_sensitivity_athwartship",
+    "angle_offset_alongship",
+    "angle_offset_athwartship",
+)
+
+
+def add_splitbeam_angle(source_Sv: xr.Dataset,
+                        echodata,
+                        waveform_mode: str = "CW",
+                        encode_mode: str = "power",
+                        pulse_compression: bool = False,
+                        to_disk: bool = False,
+                        drop_last_hanning_zero: bool = False) -> xr.Dataset:
+    """Add split-beam angles to an Sv dataset with echopype.
+
+    ``echopype.consolidate.add_splitbeam_angle`` reads the four angle
+    calibration parameters from ``source_Sv``. A calibration that set one of
+    them on some channels only leaves None on the others, which makes echopype
+    fail with a ``TypeError`` deep inside the computation, so each is checked
+    first and a None is reported by parameter and channel. NaN is left to
+    echopype, which gives NaN angles for it, as for a single-beam channel.
+
+    Args:
+        source_Sv: Sv dataset holding the angle calibration parameters.
+        echodata: The raw file's EchoData.
+        waveform_mode: ``"CW"`` or ``"BB"``.
+        encode_mode: ``"power"`` or ``"complex"``.
+        pulse_compression: Pulse-compress broadband complex samples.
+        to_disk: Write the angles back when ``source_Sv`` is a path.
+        drop_last_hanning_zero: echopype's broadband compatibility option.
+
+    Returns:
+        xr.Dataset: ``source_Sv`` with ``angle_alongship`` and
+        ``angle_athwartship``.
+
+    Raises:
+        ValueError: If an angle parameter is None on some channel.
+    """
+    for name in _ANGLE_PARAMS:
+        if name not in source_Sv:
+            continue
+        values = source_Sv[name]
+        missing = [
+            str(channel)
+            for channel in values["channel"].values
+            if any(
+                value is None
+                for value in np.ravel(values.sel(channel=channel).values)
+            )
+        ]
+        if missing:
+            raise ValueError(
+                f"{name} has no value on channel(s) {', '.join(missing)}, so "
+                "split-beam angles cannot be computed. Give the calibration a "
+                "value for it, or set omit_unset on "
+                "extract_standardized_cal_params when no channel has one, so "
+                "the raw file's value is used."
+            )
+    return ep.consolidate.add_splitbeam_angle(
+        source_Sv,
+        echodata,
+        waveform_mode=waveform_mode,
+        encode_mode=encode_mode,
+        pulse_compression=pulse_compression,
+        to_disk=to_disk,
+        drop_last_hanning_zero=drop_last_hanning_zero,
+    )
+
+
 def plan_time_windows(raw_file_paths,
                       window_mins: int = 20,
                       no_data_gap_hours: float = 3.0,
@@ -521,7 +592,8 @@ def select_ping_time_range(ds_Sv: xr.Dataset,
                            allow_empty: bool = False,
                            dim: str = "ping_time",
                            windows: list | None = None,
-                           snap_to_bin: str | None = None) -> xr.Dataset | None:
+                           snap_to_bin: str | None = None,
+                           pad: str | None = None) -> xr.Dataset | None:
     """Narrow a Dataset to a ping_time window, or to the union of several.
 
     The user-facing entry point into a survey-wide Sv store.  A survey-level
@@ -549,6 +621,9 @@ def select_ping_time_range(ds_Sv: xr.Dataset,
         start: Inclusive ISO datetime lower bound (e.g. "2024-10-15T13:38").
             None leaves the start open.
         end: Inclusive ISO datetime upper bound.  None leaves the end open.
+            A string covers the whole period it names, so "2024-10-15T13:38"
+            keeps pings through the end of that minute, with or without
+            *snap_to_bin* and *pad*.
         dim: Time coordinate to slice.  Defaults to ``ping_time``.  Binned
             products carry the bin's left edge under a different name, so a
             per-cell statistics dataset is windowed with
@@ -580,6 +655,10 @@ def select_ping_time_range(ds_Sv: xr.Dataset,
             their pings and a window ending just inside a bin cannot leave it
             empty.  Edges are aligned to the epoch, as ``compute_mvbs`` aligns
             them for any width that divides a day.
+        pad: Duration such as ``"60s"`` added to both ends of every window,
+            after any snapping.  Use it when the selection feeds a windowed
+            operation such as :func:`smooth_sv`, which needs a few pings past
+            each end and trims back to the true window itself.
 
     Returns:
         xr.Dataset: The ``ping_time`` slice of *ds_Sv*.  Returned lazily when
@@ -600,7 +679,9 @@ def select_ping_time_range(ds_Sv: xr.Dataset,
             raise ValueError(
                 "pass windows alone, not alongside window or start/end"
             )
-        return _select_union_of_windows(ds_Sv, windows, allow_empty, dim, snap_to_bin)
+        return _select_union_of_windows(
+            ds_Sv, windows, allow_empty, dim, snap_to_bin, pad
+        )
 
     if window is not None:
         if start is not None or end is not None:
@@ -631,6 +712,7 @@ def select_ping_time_range(ds_Sv: xr.Dataset,
                 f"start {start!r} is after end {end!r}; the window is empty"
             )
     start, end = _snap_bounds_to_bin(start, end, snap_to_bin)
+    start, end = _pad_bounds(start, end, pad)
 
     if dim not in ds_Sv.dims:
         raise ValueError(
@@ -656,6 +738,30 @@ def select_ping_time_range(ds_Sv: xr.Dataset,
     return windowed
 
 
+def _inclusive_end(end):
+    """Give the last instant an end bound covers when used in a selection.
+
+    A label slice treats a string end as the whole period it names, so
+    "2024-10-15T13:38" keeps pings through 13:38:59.999999999. Arithmetic on
+    the bound has to start from that instant to keep the same pings.
+
+    Args:
+        end (str | datetime): Upper bound.
+
+    Returns:
+        pd.Timestamp: The last nanosecond of the period a naive string names.
+        A timezone-aware string or a datetime is returned as its own instant.
+    """
+    stamp = pd.Timestamp(end)
+    if not isinstance(end, str) or stamp.tzinfo is not None:
+        return stamp
+    try:
+        period = pd.Period(end)
+    except ValueError:
+        return stamp
+    return (period + 1).start_time - pd.Timedelta(1, "ns")
+
+
 def _snap_bounds_to_bin(start, end, snap_to_bin):
     """Widen a window outward to whole bins of width *snap_to_bin*.
 
@@ -677,11 +783,39 @@ def _snap_bounds_to_bin(start, end, snap_to_bin):
     if start is not None:
         start = pd.Timestamp(start).floor(width)
     if end is not None:
-        end = pd.Timestamp(end).floor(width) + width - pd.Timedelta(1, "ns")
+        end = _inclusive_end(end).floor(width) + width - pd.Timedelta(1, "ns")
     return start, end
 
 
-def _select_union_of_windows(ds_Sv, windows, allow_empty, dim, snap_to_bin=None):
+def _pad_bounds(start, end, pad):
+    """Widen a window by *pad* on both ends.
+
+    Args:
+        start (str | None): Lower bound, or None for open.
+        end (str | None): Upper bound, or None for open.
+        pad (str | None): Duration such as "60s". None returns the bounds
+            unchanged.
+
+    Returns:
+        tuple: The widened ``(start, end)``.
+
+    Raises:
+        ValueError: If *pad* is negative.
+    """
+    if pad is None:
+        return start, end
+    width = pd.Timedelta(pad)
+    if width < pd.Timedelta(0):
+        raise ValueError(f"pad must not be negative, got {pad!r}")
+    if start is not None:
+        start = pd.Timestamp(start) - width
+    if end is not None:
+        end = _inclusive_end(end) + width
+    return start, end
+
+
+def _select_union_of_windows(ds_Sv, windows, allow_empty, dim, snap_to_bin=None,
+                             pad=None):
     """Keep every ping of *ds_Sv* inside at least one of *windows*.
 
     Slices are taken lazily and concatenated, then pings selected by two
@@ -718,6 +852,7 @@ def _select_union_of_windows(ds_Sv, windows, allow_empty, dim, snap_to_bin=None)
                     f"start {w_start!r} is after end {w_end!r}; the window is empty"
                 )
         w_start, w_end = _snap_bounds_to_bin(w_start, w_end, snap_to_bin)
+        w_start, w_end = _pad_bounds(w_start, w_end, pad)
         piece = ds_Sv.sel({dim: slice(w_start, w_end)})
         if piece.sizes.get(dim, 0):
             pieces.append(piece)
@@ -756,6 +891,387 @@ def _select_union_of_windows(ds_Sv, windows, allow_empty, dim, snap_to_bin=None)
     return joined
 
 
+def ping_time_selection_is_empty(spans: Mapping,
+                                 start: str | None = None,
+                                 end: str | None = None,
+                                 window: Mapping | None = None,
+                                 allow_empty: bool = False,
+                                 dim: str = "ping_time",
+                                 windows: list | None = None,
+                                 snap_to_bin: str | None = None,
+                                 pad: str | None = None) -> bool:
+    """Tell from a dataset's time span alone that select_ping_time_range returns None.
+
+    Lets a runner skip opening a stored dataset that every window misses. Takes
+    the arguments of select_ping_time_range with *spans* in place of the
+    dataset. Only a certain answer is True: a window that falls inside the span
+    can still select nothing, between two pings, and arguments the op would
+    reject are left for the op to report. Both give False, and the op runs.
+
+    Args:
+        spans: Mapping of dimension name to its ``[first, last]`` values, as
+            datetimes or ISO strings, taken from an increasing coordinate.
+        start: As in select_ping_time_range.
+        end: As in select_ping_time_range.
+        window: As in select_ping_time_range.
+        allow_empty: As in select_ping_time_range. False always gives False,
+            since the op then raises rather than returning None.
+        dim: As in select_ping_time_range.
+        windows: As in select_ping_time_range.
+        snap_to_bin: As in select_ping_time_range.
+        pad: As in select_ping_time_range.
+
+    Returns:
+        bool: True when select_ping_time_range is certain to return None.
+    """
+    if not allow_empty:
+        return False
+    try:
+        first, last = spans[dim]
+        index = pd.DatetimeIndex([pd.Timestamp(first), pd.Timestamp(last)])
+        if index[0] > index[1]:
+            return False
+        bounds = _window_bounds(start, end, window, windows)
+        if not bounds:
+            return False
+        for w_start, w_end in bounds:
+            if w_start is None and w_end is None:
+                return False
+            if w_start is not None and w_end is not None:
+                if pd.Timestamp(w_start) > pd.Timestamp(w_end):
+                    return False
+        for w_start, w_end in bounds:
+            lo, hi = _snap_bounds_to_bin(w_start, w_end, snap_to_bin)
+            lo, hi = _pad_bounds(lo, hi, pad)
+            i, j = index.slice_locs(lo, hi)
+            if i != j or i == 1:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _window_bounds(start, end, window, windows):
+    """List the ``(start, end)`` pairs select_ping_time_range would select.
+
+    Returns:
+        list: The pairs, or an empty list when the op would raise instead.
+    """
+    if windows is not None and len(windows) == 0:
+        windows = None
+    if windows is not None:
+        if window is not None or start is not None or end is not None:
+            return []
+        if not isinstance(windows, (list, tuple)):
+            return []
+        if not all(isinstance(entry, Mapping) for entry in windows):
+            return []
+        return [(entry.get("start"), entry.get("end")) for entry in windows]
+    if window is not None:
+        if start is not None or end is not None or not isinstance(window, Mapping):
+            return []
+        return [(window.get("start"), window.get("end"))]
+    return [(start, end)]
+
+
+def _box_sum(values, size, axis):
+    """Sum *values* over a centered window along one axis.
+
+    Positions past either end count as zero, so a window near an end sums only
+    what it covers. Each window is added in a fixed order, so the result for an
+    element depends only on the values inside its window.
+
+    Args:
+        values (np.ndarray): Array to sum.
+        size (int): Odd window length.
+        axis (int): Axis the window runs along.
+
+    Returns:
+        np.ndarray: Window sums, the shape and dtype of *values*.
+    """
+    half = size // 2
+    if half == 0:
+        return values
+    pad_width = [(0, 0)] * values.ndim
+    pad_width[axis] = (half, half)
+    padded = np.pad(values, pad_width)
+    n = values.shape[axis]
+    index = [slice(None)] * values.ndim
+    total = np.zeros_like(values)
+    for offset in range(size):
+        index[axis] = slice(offset, offset + n)
+        total += padded[tuple(index)]
+    return total
+
+
+def _box_mean_db(block, ping_axis, range_axis, ping_num, range_sample_num,
+                 fill_missing):
+    """Average a block of dB values over a centered box, in the linear domain.
+
+    Non-finite samples are left out of every average they would fall in.
+
+    Args:
+        block (np.ndarray): Values in dB.
+        ping_axis (int): Axis of *block* along ping_time.
+        range_axis (int): Axis of *block* along range_sample.
+        ping_num (int): Odd window length along ping_time.
+        range_sample_num (int): Odd window length along range_sample.
+        fill_missing (bool): Give a non-finite sample the average of the finite
+            samples around it instead of leaving it NaN.
+
+    Returns:
+        np.ndarray: The averaged block in dB, with the dtype of *block*.
+    """
+    valid = np.isfinite(block)
+    linear = np.where(valid, 10.0 ** (block.astype(np.float64) / 10.0), 0.0)
+    total = _box_sum(
+        _box_sum(linear, range_sample_num, range_axis), ping_num, ping_axis
+    )
+    count = _box_sum(
+        _box_sum(valid.astype(np.int32), range_sample_num, range_axis),
+        ping_num, ping_axis,
+    )
+    keep = count > 0 if fill_missing else valid
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mean = 10.0 * np.log10(total / count)
+    return np.where(keep, mean, np.nan).astype(block.dtype, copy=False)
+
+
+def _warn_if_window_unpadded(ping_index, start, end, ping_num):
+    """Warn when too few pings lie outside a trim window to smooth its ends.
+
+    Args:
+        ping_index (pd.Index): The ping times that were smoothed.
+        start: Lower trim bound, or None for open.
+        end: Upper trim bound, or None for open.
+        ping_num (int): Window length along ping_time.
+    """
+    half = ping_num // 2
+    if half == 0 or not ping_index.is_monotonic_increasing:
+        return
+    first, stop = ping_index.slice_locs(start, end)
+    short = []
+    if start is not None and first < half:
+        short.append(f"{first} before its start")
+    if end is not None and len(ping_index) - stop < half:
+        short.append(f"{len(ping_index) - stop} after its end")
+    if short:
+        print(
+            f"WARNING: smooth_sv needs {half} pings outside the window on each "
+            f"side and found {' and '.join(short)}, so the pings at that end "
+            "are averaged over a one sided window. Pad the upstream selection, "
+            "unless the data ends there."
+        )
+
+
+def _range_spacing_per_ping(ds_Sv):
+    """Spacing between the first two range samples, per ping and channel.
+
+    Args:
+        ds_Sv (xr.Dataset): Dataset that may carry ``echo_range``.
+
+    Returns:
+        np.ndarray | None: Array of shape ``(n_pings, n_other)``, or None when
+        ``echo_range`` is missing, does not vary along ping_time, or has fewer
+        than two range samples.
+    """
+    echo_range = ds_Sv.get("echo_range")
+    if echo_range is None or "ping_time" not in echo_range.dims:
+        return None
+    if echo_range.sizes.get("range_sample", 0) < 2:
+        return None
+    first_two = echo_range.isel(range_sample=slice(0, 2))
+    spacing = first_two.diff("range_sample").squeeze("range_sample", drop=True)
+    spacing = spacing.transpose("ping_time", ...)
+    return _computed_values(spacing).reshape(spacing.sizes["ping_time"], -1)
+
+
+def _continuous_segments(ds_Sv, max_gap, check_range_spacing=True):
+    """Split the pings into runs a moving average may cross.
+
+    A run ends where the time to the next ping exceeds *max_gap* or where the
+    range spacing changes between two pings, for example at a pulse length
+    change or where two files carry different sound speeds. Each split depends
+    only on the two pings either side of it.
+
+    Args:
+        ds_Sv (xr.Dataset): Dataset with a ``ping_time`` dimension.
+        max_gap (str | None): Duration such as "60s". None never splits on
+            time.
+        check_range_spacing (bool): Also split where the range spacing
+            changes.
+
+    Returns:
+        tuple: ``(segments, n_gaps, n_spacing_changes)``, where segments is a
+        list of ``(start, stop)`` ping index pairs covering every ping.
+
+    Raises:
+        ValueError: If *max_gap* is not a positive duration.
+    """
+    n_pings = ds_Sv.sizes["ping_time"]
+    splits = np.zeros(max(n_pings - 1, 0), dtype=bool)
+    n_gaps = 0
+    if max_gap is not None:
+        limit = pd.Timedelta(max_gap)
+        if limit <= pd.Timedelta(0):
+            raise ValueError(f"max_gap must be a positive duration, got {max_gap!r}")
+        gaps = np.diff(ds_Sv["ping_time"].values) > limit.to_timedelta64()
+        n_gaps = int(gaps.sum())
+        splits |= gaps
+    n_changes = 0
+    spacing = _range_spacing_per_ping(ds_Sv) if check_range_spacing else None
+    if spacing is not None and n_pings > 1:
+        same = np.isclose(spacing[1:], spacing[:-1], rtol=1e-6, equal_nan=True)
+        changes = ~same.all(axis=1)
+        n_changes = int(changes.sum())
+        splits |= changes
+    edges = (np.flatnonzero(splits) + 1).tolist()
+    segments = list(zip([0] + edges, edges + [n_pings]))
+    return segments, n_gaps, n_changes
+
+
+def smooth_sv(ds_Sv: xr.Dataset,
+              ping_num: int = 7,
+              range_sample_num: int = 21,
+              start: str | None = None,
+              end: str | None = None,
+              window: Mapping | None = None,
+              fill_missing: bool = False,
+              max_gap: str | None = None,
+              check_range_spacing: bool = True) -> xr.Dataset:
+    """Smooth Sv with a centered moving average over pings and range samples.
+
+    Each sample becomes the mean of the box of samples around it, taken in the
+    linear domain and converted back to dB. NaN samples are left out of the
+    averages, and a window reaching past the first or last ping, or past
+    either end of the range axis, averages only the samples it covers.
+
+    Run it on Sv merged across files, not per file, so the window slides
+    across file boundaries. To smooth the ends of a time window from full
+    windows as well, select the window with a ``pad`` in
+    :func:`select_ping_time_range` and give the true bounds here: the padding
+    is smoothed with the rest and then trimmed off. A ping's result depends
+    only on the pings and samples inside its box, so it is the same whichever
+    window it was requested in.
+
+    The average never crosses a break in the data. The pings are split where
+    the time between two pings exceeds *max_gap*, and where the range spacing
+    read from ``echo_range`` changes, since ``range_sample`` then stands for
+    a different range on either side. The spacing follows the sample interval
+    and the sound speed, so a pulse length change splits the pings and so does
+    a sound speed that differs between two files. Each run is smoothed on its
+    own. Finding the spacing reads ``echo_range`` chunk by chunk, which costs
+    little since its rows repeat from ping to ping and compress well.
+
+    Stays lazy on a dask-backed input. Only ``Sv`` is smoothed; other
+    variables, including any ``Sv_corrected``, are passed through unchanged.
+
+    Args:
+        ds_Sv: Dataset whose ``Sv`` has ``ping_time`` and ``range_sample``
+            dimensions.
+        ping_num: Window length along ping_time, an odd number of pings.
+        range_sample_num: Window length along range_sample, an odd number of
+            samples.
+        start: Inclusive ISO datetime the result is trimmed to after
+            smoothing. None leaves the start as it is.
+        end: Inclusive ISO datetime the result is trimmed to after smoothing.
+            None leaves the end as it is.
+        window: Mapping supplying ``start`` and ``end`` instead of passing
+            them directly. Mutually exclusive with *start* and *end*.
+        fill_missing: Give a NaN sample the average of the valid samples in
+            its box. False keeps NaN samples NaN, so masks applied upstream
+            are preserved. Infinite samples count as missing either way.
+        max_gap: Duration such as ``"60s"``. A gap between two pings longer
+            than this splits the average. None never splits on time.
+        check_range_spacing: Split where the range spacing changes, whether
+            from the sample interval or the sound speed. Set False when every
+            ping is known to share one range geometry, for example after
+            resampling every file to one grid.
+
+    Returns:
+        xr.Dataset: *ds_Sv* with ``Sv`` smoothed, trimmed to the window when
+        one is given.
+
+    Raises:
+        ValueError: If a window length is not a positive odd integer, if
+            ``Sv`` lacks either dimension, if *max_gap* is not a positive
+            duration, or if the trim window is invalid or selects no pings.
+    """
+    for name, size in (("ping_num", ping_num),
+                       ("range_sample_num", range_sample_num)):
+        is_int = isinstance(size, int) and not isinstance(size, bool)
+        if not is_int or size < 1 or size % 2 == 0:
+            raise ValueError(f"{name} must be a positive odd integer, got {size!r}")
+    sv = ds_Sv["Sv"]
+    for dim in ("ping_time", "range_sample"):
+        if dim not in sv.dims:
+            raise ValueError(
+                f"Sv has no {dim!r} dimension; dims present: {list(sv.dims)}"
+            )
+
+    segments, n_gaps, n_changes = _continuous_segments(
+        ds_Sv, max_gap, check_range_spacing
+    )
+    ping_axis = sv.get_axis_num("ping_time")
+    range_axis = sv.get_axis_num("range_sample")
+    kwargs = {
+        "ping_axis": ping_axis,
+        "range_axis": range_axis,
+        "ping_num": ping_num,
+        "range_sample_num": range_sample_num,
+        "fill_missing": fill_missing,
+    }
+    data = sv.data if hasattr(sv.data, "map_overlap") else np.asarray(sv.data)
+    index = [slice(None)] * sv.ndim
+    pieces = []
+    for first, stop in segments:
+        index[ping_axis] = slice(first, stop)
+        piece = data[tuple(index)]
+        if hasattr(piece, "map_overlap"):
+            # dask refuses an overlap deeper than the array is long.
+            depth = {
+                ping_axis: min(ping_num // 2, piece.shape[ping_axis]),
+                range_axis: min(range_sample_num // 2, piece.shape[range_axis]),
+            }
+            piece = piece.map_overlap(
+                _box_mean_db,
+                depth=depth,
+                boundary="none",
+                dtype=sv.dtype,
+                meta=np.array((), dtype=sv.dtype),
+                **kwargs,
+            )
+        else:
+            piece = _box_mean_db(piece, **kwargs)
+        pieces.append(piece)
+    if len(pieces) == 1:
+        smoothed = pieces[0]
+    else:
+        smoothed = np.concatenate(pieces, axis=ping_axis)
+
+    out = ds_Sv.copy()
+    out["Sv"] = sv.copy(data=smoothed)
+    out["Sv"].attrs.update(
+        smooth_ping_num=ping_num, smooth_range_sample_num=range_sample_num
+    )
+    print(
+        f"smooth_sv: {ping_num} pings by {range_sample_num} range samples over "
+        f"{sv.sizes['ping_time']} pings"
+    )
+    if len(segments) > 1:
+        print(
+            f"smooth_sv: smoothed {len(segments)} runs separately, split at "
+            f"{n_gaps} time gap(s) and {n_changes} range spacing change(s)"
+        )
+
+    if start is None and end is None and window is None:
+        return out
+    bounds = _window_bounds(start, end, window, None)
+    if bounds:
+        _warn_if_window_unpadded(out.indexes["ping_time"], *bounds[0], ping_num)
+    return select_ping_time_range(out, start=start, end=end, window=window)
+
+
 def rechunk_dataset(ds_Sv: xr.Dataset, ping_time_chunk: int) -> xr.Dataset:
     """Rechunk a Dataset along ping_time.
 
@@ -764,6 +1280,11 @@ def rechunk_dataset(ds_Sv: xr.Dataset, ping_time_chunk: int) -> xr.Dataset:
     downstream op should run dask-parallel, independent of which step
     happens to run immediately before it.
 
+    A variable read from a store keeps that store's chunk encoding, and a Zarr
+    write follows the encoding over the dask chunks. A survey merged from
+    per-file stores carries the first file's, so the encoding is dropped from
+    every rechunked variable and the result is written in the chunks asked for.
+
     Args:
         ds_Sv: Dataset to rechunk.
         ping_time_chunk: Target chunk size along ping_time.
@@ -771,7 +1292,14 @@ def rechunk_dataset(ds_Sv: xr.Dataset, ping_time_chunk: int) -> xr.Dataset:
     Returns:
         xr.Dataset: *ds_Sv* rechunked along ping_time.
     """
-    return ds_Sv.chunk({"ping_time": ping_time_chunk})
+    rechunked = ds_Sv.chunk({"ping_time": ping_time_chunk})
+    for var in rechunked.variables.values():
+        if "ping_time" in var.dims:
+            var.encoding = {
+                key: value for key, value in var.encoding.items()
+                if key not in ("chunks", "preferred_chunks")
+            }
+    return rechunked
 
 
 def _deepest_finite_sample_per_ping(ds_Sv: xr.Dataset,
