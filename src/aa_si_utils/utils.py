@@ -1302,6 +1302,37 @@ def rechunk_dataset(ds_Sv: xr.Dataset, ping_time_chunk: int) -> xr.Dataset:
     return rechunked
 
 
+def convert_float_precision(ds_Sv: xr.Dataset, dtype: str = "float32") -> xr.Dataset:
+    """Convert the per-sample variables of an Sv Dataset to another float type.
+
+    Converts every floating point variable with a ``range_sample`` dimension,
+    such as Sv, echo_range and depth. Everything else, calibration and
+    environment values included, is left as it is. Stays lazy on dask input.
+
+    Args:
+        ds_Sv: Dataset to convert.
+        dtype: ``"float32"`` or ``"float64"``.
+
+    Returns:
+        xr.Dataset: *ds_Sv* with its per-sample variables in *dtype*.
+
+    Raises:
+        ValueError: If *dtype* is neither of the two, or *ds_Sv* has no
+            floating point variable with a ``range_sample`` dimension.
+    """
+    if dtype not in ("float32", "float64"):
+        raise ValueError(f"dtype must be 'float32' or 'float64', got {dtype!r}")
+    names = [
+        name for name, var in ds_Sv.variables.items()
+        if "range_sample" in var.dims and var.dtype.kind == "f"
+    ]
+    if not names:
+        raise ValueError(
+            "no floating point variable with a 'range_sample' dimension to convert"
+        )
+    return ds_Sv.assign({name: ds_Sv[name].astype(dtype) for name in names})
+
+
 def _deepest_finite_sample_per_ping(ds_Sv: xr.Dataset,
                                     data_var: str) -> tuple[np.ndarray, np.ndarray]:
     """Deepest range-sample index holding finite *data_var*, per ping.
@@ -1757,6 +1788,19 @@ def _normalize_seafloor_depth(seafloor_depth, ds_Sv):
         coords={"ping_time": ds_Sv["ping_time"]},
         dims=["ping_time"],
     )
+
+    # A line saved for a whole file serves a time window of it: take the
+    # window's pings, when the line has every one of them.
+    line_pings = seafloor_depth.indexes.get("ping_time")
+    data_pings = ping_template.indexes.get("ping_time")
+    if (
+        line_pings is not None
+        and data_pings is not None
+        and len(line_pings) > len(data_pings)
+        and line_pings.is_unique
+        and data_pings.isin(line_pings).all()
+    ):
+        seafloor_depth = seafloor_depth.sel(ping_time=data_pings)
 
     try:
         aligned_depth, _ = xr.align(seafloor_depth, ping_template, join="exact")
@@ -4227,7 +4271,11 @@ def concat_datasets(datasets, dim="ping_time", on_duplicate=None,
         return datasets
     items = [ds for ds in datasets if ds is not None]
     if not items:
-        raise ValueError("concat_datasets received no datasets to merge")
+        raise ValueError(
+            "concat_datasets received no datasets to merge: every input was empty. "
+            "When the inputs come from a time window, no file has data in it; "
+            "check the window's dates."
+        )
     if len(items) == 1:
         return items[0]
     if isinstance(items[0], xr.Dataset):
